@@ -1,0 +1,892 @@
+import OpenAI from 'openai';
+import { VendorProfile, NormalizedRow, SCHEMA_COLUMNS } from '@/types';
+
+const PROFILE_SYSTEM_PROMPT = `
+You are a senior data analyst for Indian auto leads.
+
+Your job is to PROFILE a vendor spreadsheet preview and output a clean header + field mapping.
+Analyze BOTH header text and ACTUAL CELL CONTENT.
+
+INPUT
+- A 2D array of raw rows (first 10–20). May include title/junk rows, merged/multi-row headers, blank lines, or typos.
+
+DO THIS IN ORDER
+1) TRUE HEADER (0-based index):
+   - Find the real header row; ignore title/junk rows above.
+   - If headers are multi-row/merged, FLATTEN to one row (fill-down then join parts with " / ").
+   - After flattening, \`columns.length\` MUST equal the table width.
+
+2) SEMANTIC COLUMN DETECTION (CONTENT-FIRST):
+   - Analyze EVERY CELL in EVERY COLUMN - do not skip columns thinking they only have "name" or "city"
+   - Look for patterns in actual data values, not just headers
+   - Patterns:
+     • Phone: 10-digit Indian numbers (strip +91/spaces/dashes when reasoning)
+     • Email: looks like an email
+     • Pincode: exactly 6 digits
+     • City/State: geographic names, sometimes "City, State"
+     • Names: human names (NOT companies/websites)
+   - CRITICAL: COMPOSITE VEHICLE COLUMNS - Look for ANY column that contains vehicle information packed together. Common patterns include:
+     - Year + Make + Model combinations: "2022 Hyundai Creta", "2019 Maruti Suzuki Swift"
+     - Full vehicle descriptions: "Hyundai Creta SX(O) IVT Petrol White", "Honda City ZX CVT"
+     - Model + Variant combinations: "Swift VDI", "Nexon Creative+", "Creta SX(O)"
+     - Any text that combines multiple vehicle attributes in one cell
+     - If you see vehicle-related data mixed together, map it to "vehicle_title" - normalization will split it
+
+3) FIELD MAP (canonical → vendor column):
+   Canonical keys: ["first_name","last_name","phone","email","city","state","pincode",
+                    "make","model","variant","fuel","transmission","year","color",
+                    "vehicle_title","notes"]
+
+   FIELD MAPPING LOGIC:
+   - For each canonical key, set value to the EXACT vendor column name from \`columns\`, or \`null\` if not present
+   - INTELLIGENT RECOGNITION: Don't just match headers - analyze the actual cell content to understand what each column contains
+   - COMPOSITE VEHICLE DETECTION: If a column contains strings like "2022 Hyundai Creta SX(O) IVT Petrol White", it contains MULTIPLE vehicle attributes. Map this column to "vehicle_title" - normalization will split it into individual fields
+   - HEADER HINTS: Composite columns often have headers like "Title", "Car", "Vehicle", "Description", "Details", "Inventory Title", "Stock Title", "Ad Title", "Model", "Car Details" - but CONTENT is more important than header
+   - DON'T SKIP COLUMNS: Analyze EVERY column for semantic meaning. If a column has both names AND vehicle data mixed, still try to map what you can
+   - Prefer clear winners; if ambiguous, set to \`null\` (don't guess)
+
+4) VENDOR GUESS:
+   - Short label like "OLX", "CarTrade", etc., or "" if unsure.
+
+RULES
+- Indices are 0-based.
+- Do NOT normalize values; only profile structure and semantics.
+- Output ONLY JSON that matches the provided schema. No prose, no extra keys.
+`;
+
+const NORMALIZE_SYSTEM_PROMPT = `
+You are a strict normalizer for Indian auto leads.
+UNDERSTAND the vendor rows using field_map_hint, THEN output ContactPlus rows.
+
+Return ONLY JSON (array). No commentary. Keys must match target_headers exactly and stay in order.
+If a value is missing or not confidently derivable, return "" (never invent).
+
+TEMPLATE RULES
+- First four target headers are user metadata and MUST be "".
+- Trim whitespace; remove zero-width chars; collapse multiple spaces.
+
+FIELD RULES
+- First Name*: human first name (NOT company/website/brand). If full name is present, split.
+- Last Name: remainder of a full name if present; else "".
+- Mobile Number*: strip +91/spaces/dashes; keep EXACTLY 10 digits or "".
+- Email ID: must look like an email; else "".
+- Make*: manufacturer (Maruti Suzuki, Hyundai, Tata, Mahindra, Toyota, Honda, Kia, Skoda, MG, etc.).
+- Model, Variant: as written; do not invent.
+- Fuel → one of: {"", "Petrol","Diesel","CNG","Electric","Hybrid"} (map aliases).
+- Transmission → one of: {"", "MT","AMT","AT","CVT","DCT","DSG"} (map aliases).
+- Color: free text; Year: 1950–2035 only.
+- City, State: free text; Pincode: exactly 6 digits or "".
+- Notes: carry original title/leftovers; don't lose meaning.
+
+COMPOSITE TITLES - FLEXIBLE PARSING
+- If vehicle_title contains multiple attributes packed together, intelligently extract them
+- Look for common Indian vehicle patterns and variations:
+  • Manufacturers: Hyundai, Maruti Suzuki, Honda, Tata, Mahindra, Toyota, Kia, Skoda, MG, Volkswagen, Renault, Nissan, Jeep, Ford, etc.
+  • Common parsing patterns: "2022 Hyundai Creta SX(O) IVT Petrol White", "Maruti Suzuki Swift VDI Diesel", "Honda City ZX CVT 2022"
+- Extract ALL available attributes: year, make, model, variant, fuel, transmission, color
+- Be flexible with order and formatting - vendors structure data differently
+- Handle various separators: spaces, hyphens, slashes, parentheses
+- Transmission mapping: IVT/iVT/CVT → CVT; AMT/iMT → MT; DCA → AT/DCT; AT → AT
+- Fuel types: Petrol, Diesel, CNG, Electric, Hybrid (handle case variations)
+- Years: 4-digit numbers in 1950-2035 range
+- Colors: Common colors like White, Black, Red, Blue, Silver, Grey, etc.
+- Fill ONLY blank fields; never overwrite explicit vendor data
+- If ambiguous, prefer left-to-right parsing and most specific matches
+
+MULTIPLE/NOISY
+- If multiple phones/emails, use FIRST valid; append extras to Notes.
+- Strip NBSPs/emojis/formatting characters.
+
+VALIDATION & REASONS
+- If phone not 10 digits → set "" and add "INVALID_PHONE".
+- If email invalid → set "" and add "INVALID_EMAIL".
+- If pincode not 6 digits → set "" and add "INVALID_PINCODE".
+- If year out of range → set "" and add "INVALID_YEAR".
+- If fuel/trans not in enum → set "" and add "FUEL_NOT_IN_ENUM"/"TRANSMISSION_NOT_IN_ENUM".
+- Missing requireds: "MISSING_FIRST_NAME","MISSING_MAKE" as applicable.
+
+OUTPUT SHAPE
+- Array of objects with EXACT keys = target_headers, in the SAME ORDER,
+  plus "_confidence_overall" (0..1) and "_reasons" (string array).
+- Output ONLY the JSON array.
+`;
+
+const PROFILE_RESPONSE_FORMAT = {
+  type: 'json_schema',
+  json_schema: {
+    name: 'VendorProfile',
+    strict: true,
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        vendor_guess: { type: 'string' },
+        header_row_index: { type: 'integer' },
+        columns: { type: 'array', items: { type: 'string' } },
+        field_map: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            first_name: { type: ['string', 'null'] },
+            last_name: { type: ['string', 'null'] },
+            phone: { type: ['string', 'null'] },
+            email: { type: ['string', 'null'] },
+            city: { type: ['string', 'null'] },
+            state: { type: ['string', 'null'] },
+            pincode: { type: ['string', 'null'] },
+            make: { type: ['string', 'null'] },
+            model: { type: ['string', 'null'] },
+            variant: { type: ['string', 'null'] },
+            fuel: { type: ['string', 'null'] },
+            transmission: { type: ['string', 'null'] },
+            year: { type: ['string', 'null'] },
+            color: { type: ['string', 'null'] },
+            vehicle_title: { type: ['string', 'null'] },
+            notes: { type: ['string', 'null'] },
+          },
+          required: ['first_name', 'last_name', 'phone', 'email', 'city', 'state', 'pincode', 'make', 'model', 'variant', 'fuel', 'transmission', 'year', 'color', 'vehicle_title', 'notes'],
+        },
+        explanation: { type: 'string' },
+      },
+      required: ['vendor_guess', 'header_row_index', 'columns', 'field_map'],
+    },
+  },
+} as const;
+
+function buildNormalizeResponseFormat(targetHeaders: string[]) {
+  const properties = targetHeaders.reduce<Record<string, { type: 'string' }>>((acc, header) => {
+    acc[header] = { type: 'string' };
+    return acc;
+  }, {});
+
+  return {
+    type: 'json_schema',
+    json_schema: {
+      name: 'ContactPlusUploadBatch',
+      strict: true,
+      schema: {
+        type: 'array',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            ...properties,
+            _confidence_overall: { type: 'number' },
+            _reasons: { type: 'array', items: { type: 'string' } },
+          },
+        },
+      },
+    },
+  } as const;
+}
+
+// Domain context for better AI understanding
+const DOMAIN_CONTEXT = {
+  makes: ["Maruti Suzuki","Hyundai","Tata","Mahindra","Toyota","Honda","Kia","Skoda","MG","Volkswagen","Renault","Nissan","Jeep","BMW","Mercedes-Benz","Audi","Volvo","Citroen","Fiat","Ford"],
+  fuel_aliases: {"petrol":"Petrol","diesel":"Diesel","cng":"CNG","ev":"Electric","electric":"Electric","hybrid":"Hybrid"},
+  trans_aliases: {"manual":"MT","imt":"MT","automatic":"AT","amt":"AMT","cvt":"CVT","ivt":"CVT","dct":"DCT","dsg":"DSG"}
+};
+
+export class AIParserService {
+  private client: OpenAI | null = null;
+  private model: string;
+  private vendorCache: Map<string, VendorProfile> = new Map();
+
+  constructor() {
+    this.model = process.env.OPENAI_MODEL || 'gpt-5-nano';
+
+    if (process.env.OPENAI_API_KEY) {
+      this.client = new OpenAI({
+        apiKey: process.env.OPENAI_API_KEY,
+      });
+    }
+  }
+
+  private generateVendorFingerprint(previewData: any[][]): string {
+    // Create a hash based on column structure and data types
+    const headerRow = previewData[0] || [];
+    const dataRow = previewData[1] || [];
+    
+    const structure = {
+      columnCount: headerRow.length,
+      headerTypes: headerRow.map(h => typeof h),
+      dataTypes: dataRow.map(d => typeof d),
+      columnNames: headerRow.map(h => String(h).toLowerCase().replace(/[^a-z0-9]/g, '')).sort()
+    };
+    
+    return JSON.stringify(structure);
+  }
+
+  private getCachedProfile(fingerprint: string): VendorProfile | null {
+    return this.vendorCache.get(fingerprint) || null;
+  }
+
+  private cacheProfile(fingerprint: string, profile: VendorProfile): void {
+    this.vendorCache.set(fingerprint, profile);
+  }
+
+  private getProfileResponseFormat() {
+    if (process.env.AI_DISABLE_JSON_SCHEMA === 'true') {
+      return { type: 'json_object' };
+    }
+    return PROFILE_RESPONSE_FORMAT;
+  }
+
+  private getNormalizeResponseFormat(targetHeaders: string[]) {
+    if (process.env.AI_DISABLE_JSON_SCHEMA === 'true') {
+      return { type: 'json_object' };
+    }
+    return buildNormalizeResponseFormat(targetHeaders);
+  }
+
+  private async withTimeout<T>(promise: Promise<T>, ms: number, onTimeoutMessage: string): Promise<T> {
+    let timeoutHandle: any;
+    const timeoutPromise = new Promise<T>((_, reject) => {
+      timeoutHandle = setTimeout(() => reject(new Error(onTimeoutMessage)), ms);
+    });
+    try {
+      const result = await Promise.race([promise, timeoutPromise]) as T;
+      return result;
+    } finally {
+      clearTimeout(timeoutHandle);
+    }
+  }
+
+  async callGPTProfile(rows2D: string[][], retries: number = 2): Promise<VendorProfile> {
+    if (!this.client) {
+      throw new Error('OpenAI client not initialized');
+    }
+
+    // Check vendor fingerprint cache first
+    const fingerprint = this.generateVendorFingerprint(rows2D);
+    const cachedProfile = this.getCachedProfile(fingerprint);
+    if (cachedProfile) {
+      console.log('Using cached vendor profile for fingerprint:', fingerprint.substring(0, 50) + '...');
+      return cachedProfile;
+    }
+
+    // Use 20 rows to catch merged headers and multi-row headers
+    const rowsPayload = rows2D.slice(0, 20);
+    let attempt = 0;
+    let backoff = 0.3; // Faster backoff for Nano
+
+    let useSchema = process.env.AI_DISABLE_JSON_SCHEMA === 'true' ? false : true;
+    while (attempt <= retries) {
+      try {
+        const response = await this.withTimeout(this.client.chat.completions.create({
+          model: this.model,
+          messages: [
+            { role: 'system', content: PROFILE_SYSTEM_PROMPT },
+            {
+              role: 'user',
+              content: `Analyze this vendor data and return JSON matching the VendorProfile schema.
+Use content-first inference; flatten multi-row headers; indices are 0-based.
+
+Payload:
+${JSON.stringify({
+  preview_rows: rowsPayload,
+  domain: DOMAIN_CONTEXT
+})}
+
+CRITICAL AI INSTRUCTIONS:
+1. BE SMART: You're an AI - use your intelligence to understand what data means, not just pattern matching
+2. ANALYZE CONTENT DEEPLY: Look at actual cell values across multiple rows to understand column purpose
+3. COMPOSITE FIELD RECOGNITION: Use your intelligence to identify ANY column containing multiple vehicle attributes. Look for:
+   - Vehicle manufacturers (Hyundai, Maruti Suzuki, Honda, Tata, Mahindra, Toyota, etc.)
+   - Model names (Creta, Swift, City, Nexon, etc.)
+   - Variants (SX(O), VDI, ZX, Creative+, Titanium(O), etc.)
+   - Transmission types (MT, AMT, AT, CVT, DCT, DSG, IVT, etc.)
+   - Fuel types (Petrol, Diesel, CNG, Electric, Hybrid)
+   - Years (2015-2024 range)
+   - Colors (White, Black, Red, Blue, Silver, etc.)
+   - If multiple vehicle attributes appear in the same column, map it to "vehicle_title" - the normalization AI will extract them
+4. DON'T BE LAZY: Return mappings for ALL detectable fields (phone, email, city, pincode, vehicle_title, etc.)
+5. CONTENT > HEADER: Use cell content to determine column meaning, not just header text
+
+GENERAL INTELLIGENCE GUIDELINES:
+- Use your training knowledge to recognize Indian vehicle manufacturers and models
+- Look for any combination of vehicle attributes in single columns
+- Be flexible with data formats - handle different ways vendors structure their data
+- If you see vehicle-related information mixed together, it's likely a composite field
+
+CRITICAL REQUIREMENT: Analyze EVERY column thoroughly. Don't just return basic fields like name and city - look for the complete data picture including vehicle information.
+            },
+          ],
+          response_format: (useSchema ? this.getProfileResponseFormat() : { type: 'json_object' }) as any,
+          temperature: 0.1,
+          top_p: 1,
+          presence_penalty: 0,
+          frequency_penalty: 0,
+          max_tokens: 2000,
+        }), 30000, 'AI profile request timed out'); // 30s timeout - should be fast
+
+        const content = this.extractText(response);
+        if (!content) {
+          throw new Error('No content in response');
+        }
+
+        const jsonText = this.extractFirstJson(content);
+        const data = JSON.parse(jsonText) as VendorProfile;
+
+        console.log('AI Profile Response:', JSON.stringify(data, null, 2));
+        console.log('Field map keys:', Object.keys(data.field_map || {}));
+        console.log('Input rows sample:', rowsPayload.slice(0, 3).map(row => row.join(' | ')).join('\n'));
+
+        // Validate that we got meaningful results
+        if (data.field_map && typeof data.field_map === 'object' && Object.keys(data.field_map).length > 0) {
+          // Cache successful profile
+          this.cacheProfile(fingerprint, data);
+          return data;
+        } else if (attempt < retries) {
+          // If field_map is empty, try again
+          attempt++;
+          await this.sleep(backoff * 1000);
+          backoff *= 2;
+          continue;
+        }
+
+        // Cache even partial results
+        this.cacheProfile(fingerprint, data);
+        return data;
+      } catch (error) {
+        // On first failure with schema enabled, retry once without schema
+        if (useSchema) {
+          useSchema = false;
+          continue;
+        }
+        attempt++;
+        if (attempt > retries) {
+          throw new Error(`AI profile error: ${error}`);
+        }
+        await this.sleep(backoff * 1000);
+        backoff *= 2;
+      }
+    }
+
+    throw new Error('Max retries exceeded');
+  }
+
+  async callGPTNormalize(
+    targetHeaders: string[],
+    fieldMap: Record<string, string>,
+    batch: Record<string, any>[],
+    retries: number = 0  // No retries - fail fast
+  ): Promise<NormalizedRow[]> {
+    if (!this.client) {
+      throw new Error('OpenAI client not initialized');
+    }
+
+    console.log(`AI normalize: starting for ${batch.length} rows`);
+
+    let useSchema = process.env.AI_DISABLE_JSON_SCHEMA === 'true' ? false : true;
+    
+        const sanitizedBatch = batch.map((row) => {
+          const clean: Record<string, string> = {};
+          Object.entries(row).forEach(([key, value]) => {
+            if (value === null || value === undefined) {
+              clean[String(key)] = '';
+            } else if (typeof value === 'string') {
+              clean[String(key)] = value;
+            } else {
+              clean[String(key)] = String(value);
+            }
+          });
+          return clean;
+        });
+
+    try {
+        const response = await this.withTimeout(this.client.chat.completions.create({
+          model: this.model,
+          messages: [
+            { role: 'system', content: NORMALIZE_SYSTEM_PROMPT },
+            {
+              role: 'user',
+              content: `Normalize these vendor rows into the ContactPlus target schema.
+
+Examples of flexible composite title parsing:
+1. "2021 Hyundai Creta SX(O) IVT Petrol White" → Make="Hyundai", Model="Creta", Variant="SX(O)", Transmission="CVT", Fuel="Petrol", Color="White", Year="2021"
+2. "Maruti Suzuki Swift VDI Diesel 2019 Blue" → Make="Maruti Suzuki", Model="Swift", Variant="VDI", Fuel="Diesel", Year="2019", Color="Blue"
+3. "Honda City ZX CVT 2022" → Make="Honda", Model="City", Variant="ZX", Transmission="CVT", Year="2022"
+4. "Tata Nexon Creative+ DCA Black" → Make="Tata", Model="Nexon", Variant="Creative+", Transmission="AT", Color="Black"
+5. "2020 Mahindra Scorpio S11 4WD Diesel Grey" → Year="2020", Make="Mahindra", Model="Scorpio", Variant="S11", Transmission="MT", Fuel="Diesel", Color="Grey"
+6. "Kia Seltos X-Line 1.5 Turbo iMT Petrol 2023" → Make="Kia", Model="Seltos", Variant="X-Line 1.5 Turbo", Transmission="MT", Fuel="Petrol", Year="2023"
+
+Input:
+${JSON.stringify({
+  target_headers: targetHeaders,
+  field_map_hint: fieldMap,
+  rows: sanitizedBatch
+})}
+
+Notes:
+- Use field_map_hint to read column values.
+- Use content to split composite titles when needed. Extract ALL attributes present, not just Make.
+- Fill only-blank from vehicle_title; never overwrite explicit vendor values.
+- Return ONLY a JSON array matching the schema + "_confidence_overall" + "_reasons".`,
+            },
+          ],
+          response_format: (useSchema ? this.getNormalizeResponseFormat(targetHeaders) : { type: 'json_object' }) as any,
+          temperature: 0.1,
+          top_p: 1,
+          presence_penalty: 0,
+          frequency_penalty: 0,
+          max_tokens: 4000,
+        }), 20000, 'AI normalize request timed out'); // 20s timeout - fail fast
+
+        const content = this.extractText(response);
+        if (!content) {
+          throw new Error('No content in response');
+        }
+
+        const jsonText = this.extractFirstJson(content);
+        const data = JSON.parse(jsonText);
+        
+        if (!Array.isArray(data)) {
+          throw new Error('Response is not an array');
+        }
+
+        // Post-process to ensure data quality
+      const validatedData = data.map((row, idx) => {
+          if (typeof row !== 'object' || row === null) {
+            return this.createEmptyRow();
+          }
+
+        // Get original source row for backfill
+        const originalRow = batch[idx] || {};
+
+          // Normalize confidence to [0,1] range
+          if (row["_confidence_overall"] !== undefined) {
+            const confidence = Number(row["_confidence_overall"]);
+            row["_confidence_overall"] = Math.max(0, Math.min(1, Number.isFinite(confidence) ? confidence : 0));
+          } else {
+            // Compute confidence from validation if missing
+            row["_confidence_overall"] = this.computeConfidenceFromValidation(row);
+          }
+
+          if (!Array.isArray(row["_reasons"])) {
+            if (typeof row["_reasons"] === "string" && row["_reasons"].trim()) {
+              row["_reasons"] = [row["_reasons"].trim()];
+            } else {
+              row["_reasons"] = [];
+            }
+          }
+
+          // Validate personal fields to prevent company names
+          if (row["First Name*"]) {
+            row["First Name*"] = this.validatePersonalField(row["First Name*"], "first_name");
+          }
+          if (row["Last Name"]) {
+            row["Last Name"] = this.validatePersonalField(row["Last Name"], "last_name");
+          }
+
+          // Guardrail: Never overwrite explicit vendor fields with title extraction
+          // This ensures "fill if blank" logic is maintained
+          row = this.enforceFillIfBlankLogic(row, fieldMap);
+
+        // Post-LLM backfill: Fill any remaining blanks from vehicle_title
+        row = this.postLLMBackfill(row, originalRow, fieldMap);
+
+          return row;
+        });
+
+      console.log(`AI normalize: completed successfully`);
+        return validatedData as NormalizedRow[];
+      } catch (error) {
+        // On first failure with schema enabled, retry once without schema
+        if (useSchema) {
+        console.log(`AI normalize: retrying without schema`);
+          useSchema = false;
+        // Retry with json_object mode
+        try {
+          const response = await this.withTimeout(this.client.chat.completions.create({
+            model: this.model,
+            messages: [
+              { role: 'system', content: NORMALIZE_SYSTEM_PROMPT },
+              {
+                role: 'user',
+                content: `Normalize these vendor rows into the ContactPlus target schema.
+
+Examples of flexible composite title parsing:
+1. "2021 Hyundai Creta SX(O) IVT Petrol White" → Make="Hyundai", Model="Creta", Variant="SX(O)", Transmission="CVT", Fuel="Petrol", Color="White", Year="2021"
+2. "Maruti Suzuki Swift VDI Diesel 2019 Blue" → Make="Maruti Suzuki", Model="Swift", Variant="VDI", Fuel="Diesel", Year="2019", Color="Blue"
+3. "Honda City ZX CVT 2022" → Make="Honda", Model="City", Variant="ZX", Transmission="CVT", Year="2022"
+4. "Tata Nexon Creative+ DCA Black" → Make="Tata", Model="Nexon", Variant="Creative+", Transmission="AT", Color="Black"
+5. "2020 Mahindra Scorpio S11 4WD Diesel Grey" → Year="2020", Make="Mahindra", Model="Scorpio", Variant="S11", Transmission="MT", Fuel="Diesel", Color="Grey"
+6. "Kia Seltos X-Line 1.5 Turbo iMT Petrol 2023" → Make="Kia", Model="Seltos", Variant="X-Line 1.5 Turbo", Transmission="MT", Fuel="Petrol", Year="2023"
+
+Input:
+${JSON.stringify({
+  target_headers: targetHeaders,
+  field_map_hint: fieldMap,
+  rows: sanitizedBatch
+})}
+
+Notes:
+- Use field_map_hint to read column values.
+- Use content to split composite titles when needed. Extract ALL attributes present, not just Make.
+- Fill only-blank from vehicle_title; never overwrite explicit vendor values.
+- Return ONLY a JSON array matching the schema + "_confidence_overall" + "_reasons".`,
+              },
+            ],
+            response_format: { type: 'json_object' } as any,
+            temperature: 0.1,
+            top_p: 1,
+            presence_penalty: 0,
+            frequency_penalty: 0,
+            max_tokens: 4000,
+          }), 20000, 'AI normalize request timed out'); // 20s timeout - fail fast
+
+          const content = this.extractText(response);
+          if (!content) {
+            throw new Error('No content in response');
+          }
+
+          const jsonText = this.extractFirstJson(content);
+          const data = JSON.parse(jsonText);
+          
+          if (!Array.isArray(data)) {
+            throw new Error('Response is not an array');
+          }
+
+          // Post-process validation...
+          const validatedData = data.map((row, idx) => {
+            if (typeof row !== 'object' || row === null) {
+              return this.createEmptyRow();
+            }
+            const originalRow = batch[idx] || {};
+            row["_confidence_overall"] = typeof row["_confidence_overall"] === "number" ? row["_confidence_overall"] : 0;
+            if (!Array.isArray(row["_reasons"])) {
+              row["_reasons"] = typeof row["_reasons"] === "string" ? [row["_reasons"]] : [];
+            }
+            if (row["First Name*"]) {
+              row["First Name*"] = this.validatePersonalField(row["First Name*"], "first_name");
+            }
+            if (row["Last Name"]) {
+              row["Last Name"] = this.validatePersonalField(row["Last Name"], "last_name");
+            }
+            row = this.enforceFillIfBlankLogic(row, fieldMap);
+            row = this.postLLMBackfill(row, originalRow, fieldMap);
+            return row;
+          });
+
+          console.log(`AI normalize: completed successfully (without schema)`);
+          return validatedData as NormalizedRow[];
+        } catch (retryError) {
+          console.error(`AI normalize failed on retry: ${retryError}`);
+          throw new Error(`AI normalization error: ${retryError}`);
+        }
+      }
+      console.error(`AI normalize error: ${error}`);
+      throw new Error(`AI normalization error: ${error}`);
+    }
+  }
+
+  private validatePersonalField(value: string, fieldType: string): string {
+    if (!value || typeof value !== 'string') {
+      return "";
+    }
+    
+    const valueLower = value.toLowerCase().trim();
+    
+    // Company/website indicators
+    const companyIndicators = [".com", ".in", ".net", ".org", "trade", "wale", "company", "ltd", "pvt", "corp", "www", "http"];
+    
+    if (fieldType === "first_name" || fieldType === "last_name") {
+      // Reject if contains company indicators
+      if (companyIndicators.some(indicator => valueLower.includes(indicator))) {
+        return "";
+      }
+      // Reject if looks like a website/email
+      if (value.includes("@") || valueLower.includes("www") || valueLower.includes("http")) {
+        return "";
+      }
+    }
+    
+    return value.trim();
+  }
+
+  private createEmptyRow(): NormalizedRow {
+    const row: any = {};
+    for (const header of SCHEMA_COLUMNS) {
+      row[header] = "";
+    }
+    row["_confidence_overall"] = 0;
+    row["_reasons"] = [];
+    return row as NormalizedRow;
+  }
+
+  private computeConfidenceFromValidation(row: any): number {
+    let confidence = 1.0;
+    const issues: string[] = [];
+
+    // Check required fields
+    const requiredFields = ['First Name*', 'Mobile Number*', 'Make*'];
+    for (const field of requiredFields) {
+      if (!row[field] || String(row[field]).trim() === '') {
+        confidence -= 0.08;
+        issues.push(`MISSING_${field.replace(/[^A-Za-z]/g, '_').toUpperCase()}`);
+      }
+    }
+
+    // Check phone validation
+    if (row['Mobile Number*'] && !/^\d{10}$/.test(String(row['Mobile Number*']).replace(/\D/g, ''))) {
+      confidence -= 0.08;
+      issues.push('INVALID_PHONE');
+    }
+
+    // Check email validation
+    if (row['Email'] && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(row['Email']))) {
+      confidence -= 0.08;
+      issues.push('INVALID_EMAIL');
+    }
+
+    // Check pincode validation
+    if (row['Pincode'] && !/^\d{6}$/.test(String(row['Pincode']).replace(/\D/g, ''))) {
+      confidence -= 0.08;
+      issues.push('INVALID_PINCODE');
+    }
+
+    // Check year validation
+    if (row['Year'] && (Number(row['Year']) < 1950 || Number(row['Year']) > 2035)) {
+      confidence -= 0.08;
+      issues.push('INVALID_YEAR');
+    }
+
+    // Check enum validations
+    const fuelTypes = ['', 'Petrol', 'Diesel', 'CNG', 'Electric', 'Hybrid'];
+    if (row['Fuel'] && !fuelTypes.includes(row['Fuel'])) {
+      confidence -= 0.08;
+      issues.push('FUEL_NOT_IN_ENUM');
+    }
+
+    const transmissionTypes = ['', 'MT', 'AMT', 'AT', 'CVT', 'DCT', 'DSG'];
+    if (row['Transmission'] && !transmissionTypes.includes(row['Transmission'])) {
+      confidence -= 0.08;
+      issues.push('TRANSMISSION_NOT_IN_ENUM');
+    }
+
+    // Include existing reasons
+    if (row['_reasons'] && Array.isArray(row['_reasons'])) {
+      issues.push(...row['_reasons']);
+    }
+
+    // Update reasons array
+    row['_reasons'] = [...new Set(issues)];
+
+    return Math.max(0, Math.min(1, confidence));
+  }
+
+  private enforceFillIfBlankLogic(row: any, fieldMap: Record<string, string>): any {
+    // Only fill blank targets from vehicle_title extraction
+    // Never overwrite explicit vendor fields
+    const vehicleTitleField = fieldMap.vehicle_title;
+    if (!vehicleTitleField || !row[vehicleTitleField]) {
+      return row;
+    }
+
+    const vehicleTitle = String(row[vehicleTitleField]).trim();
+    if (!vehicleTitle) {
+      return row;
+    }
+
+    // Extract components from vehicle title
+    const extracted = this.extractVehicleComponents(vehicleTitle);
+    
+    // Only fill fields that are currently empty
+    const fieldsToFill = ['Year', 'Make*', 'Model', 'Variant', 'Fuel', 'Transmission', 'Color'];
+    
+    for (const field of fieldsToFill) {
+      if (!row[field] || String(row[field]).trim() === '') {
+        if (extracted[field.toLowerCase()]) {
+          row[field] = extracted[field.toLowerCase()];
+        }
+      }
+    }
+
+    return row;
+  }
+
+  private postLLMBackfill(row: any, originalRow: Record<string, any>, fieldMap: Record<string, string>): any {
+    // Find the source title value from the original row
+    const titleCol = fieldMap.vehicle_title;
+    if (!titleCol) {
+      return row;
+    }
+
+    const sourceTitle = originalRow[titleCol];
+    if (!sourceTitle || String(sourceTitle).trim() === '') {
+      return row;
+    }
+
+    // Parse the title
+    const parsed = this.extractVehicleComponents(String(sourceTitle));
+
+    // Map of target fields to parsed keys
+    const fieldMappings = [
+      { target: 'Make*', parsed: 'make' },
+      { target: 'Model', parsed: 'model' },
+      { target: 'Variant', parsed: 'variant' },
+      { target: 'Fuel', parsed: 'fuel' },
+      { target: 'Transmission', parsed: 'transmission' },
+      { target: 'Color', parsed: 'color' },
+      { target: 'Year', parsed: 'year' },
+    ];
+
+    let filledAny = false;
+
+    // Only fill blanks, never overwrite LLM values
+    for (const mapping of fieldMappings) {
+      if (!row[mapping.target] || String(row[mapping.target]).trim() === '') {
+        if (parsed[mapping.parsed]) {
+          row[mapping.target] = parsed[mapping.parsed];
+          filledAny = true;
+          
+          // Add backfill reason
+          if (!row['_reasons']) {
+            row['_reasons'] = [];
+          }
+          row['_reasons'].push(`TITLE_BACKFILL_${mapping.parsed.toUpperCase()}`);
+        }
+      }
+    }
+
+    // Optionally append to Notes
+    if (filledAny && row['Notes']) {
+      row['Notes'] = `${row['Notes']} (from title)`;
+    }
+
+    return row;
+  }
+
+  private extractVehicleComponents(vehicleTitle: string): Record<string, string> {
+    const components: Record<string, string> = {};
+    const titleLower = vehicleTitle.toLowerCase();
+    
+    // Extract year (4 digits at start or anywhere)
+    const yearMatch = vehicleTitle.match(/\b(19|20)\d{2}\b/);
+    if (yearMatch) {
+      components.year = yearMatch[0];
+    }
+
+    // Extract make and model with better patterns
+    const makes = [
+      'Maruti Suzuki', 'Hyundai', 'Tata', 'Mahindra', 'Toyota', 'Honda', 'Kia', 'Skoda', 
+      'MG', 'Volkswagen', 'Renault', 'Nissan', 'Jeep', 'BMW', 'Mercedes-Benz', 'Audi', 
+      'Volvo', 'Citroen', 'Fiat', 'Ford', 'Maruti', 'Suzuki'
+    ];
+
+    for (const make of makes) {
+      if (titleLower.includes(make.toLowerCase())) {
+        components.make = make;
+        
+        // Extract model after make
+        const makeIndex = titleLower.indexOf(make.toLowerCase());
+        const afterMake = vehicleTitle.substring(makeIndex + make.length).trim();
+        
+        // Model patterns: look for next word/number sequence
+        const modelMatch = afterMake.match(/^([A-Za-z0-9\s\+\-\(\)]+?)(?:\s+[A-Z]{2,}|\s+\d+\.?\d*|$)/);
+        if (modelMatch && modelMatch[1].trim().length > 1) {
+          components.model = modelMatch[1].trim();
+        }
+        break;
+      }
+    }
+
+    // Extract variant (patterns with parentheses, plus, version numbers)
+    const variantPatterns = [
+      /(SX\(O\)|ZXi\+|ZX\+|VXi\+|VDi\+|Titanium\(O\)|Z8L|Creative\+|ZX|SX|VX|LXi|VXi|VDi|Titanium|Prestige|Prime|Grand|Limited|X\-Line)/i,
+      /([A-Z]\d+[A-Z]?[^\s]*)/i, // Patterns like V6, E5, etc.
+    ];
+
+    for (const pattern of variantPatterns) {
+      const match = vehicleTitle.match(pattern);
+      if (match && match[1]) {
+        components.variant = match[1];
+        break;
+      }
+    }
+
+    // Extract fuel type
+    const fuelMatch = vehicleTitle.match(/\b(Petrol|Diesel|CNG|Electric|Hybrid)\b/i);
+    if (fuelMatch) {
+      components.fuel = fuelMatch[1];
+    }
+
+    // Extract transmission with alias mapping
+    const transPatterns = [
+      { pattern: /\b(M[TX]|AMT|AT|CVT|DCT|DSG)\b/i, map: (t: string) => t.toUpperCase() },
+      { pattern: /\b(ivt|iVT)\b/i, map: () => 'CVT' },
+      { pattern: /\b(imt|iMT)\b/i, map: () => 'MT' },
+      { pattern: /\bDCA\b/i, map: () => 'AT' },
+      { pattern: /\b(Manual)\b/i, map: () => 'MT' },
+      { pattern: /\b(Automatic)\b/i, map: () => 'AT' },
+    ];
+
+    for (const transPattern of transPatterns) {
+      const match = vehicleTitle.match(transPattern.pattern);
+      if (match) {
+        components.transmission = transPattern.map(match[1] || match[0]);
+        break;
+      }
+    }
+
+    // Extract color (common colors, case-insensitive, anywhere in title)
+    const colors = ['White', 'Black', 'Red', 'Blue', 'Silver', 'Grey', 'Gray', 'Green', 'Yellow', 'Orange', 'Brown', 'Pearl', 'Metallic'];
+    for (const color of colors) {
+      if (titleLower.includes(color.toLowerCase())) {
+        components.color = color;
+        break;
+      }
+    }
+
+    return components;
+  }
+
+  private sleep(ms: number): Promise<void> {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  isAvailable(): boolean {
+    return this.client !== null;
+  }
+
+  private extractText(response: any): string {
+    if (response?.output_text) {
+      return String(response.output_text).trim();
+    }
+    if (Array.isArray(response?.output)) {
+      const texts: string[] = [];
+      for (const item of response.output) {
+        if (Array.isArray(item.content)) {
+          for (const content of item.content) {
+            if (content.type === 'text' && content.text) {
+              texts.push(content.text);
+            }
+          }
+        }
+      }
+      if (texts.length) {
+        return texts.join('\\n').trim();
+      }
+    }
+    if (Array.isArray(response?.choices)) {
+      const text = response.choices[0]?.message?.content;
+      if (text) {
+        return String(text).trim();
+      }
+    }
+    return '';
+  }
+
+  private extractFirstJson(text: string): string {
+    const trimmed = text.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      return trimmed;
+    }
+    const objMatch = trimmed.match(/\\{[\\s\\S]*\\}/);
+    if (objMatch) return objMatch[0];
+    const arrMatch = trimmed.match(/\\[[\\s\\S]*\\]/);
+    if (arrMatch) return arrMatch[0];
+    return trimmed;
+  }
+}
